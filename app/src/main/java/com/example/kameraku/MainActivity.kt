@@ -43,6 +43,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+// Tahap 3 (revisi): Foto Live memakai Pratinjau + Video saja,
+// lalu foto diambil dari bingkai di tengah klip.
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
@@ -73,16 +75,12 @@ class MainActivity : AppCompatActivity() {
     private var infoKualitas = ""
 
     // Keadaan Foto Live
-    private var sedangLive = false
+    private var faseLive = FASE_DIAM
+    private val sedangLive: Boolean get() = faseLive != FASE_DIAM
     private var durasiLive = 3
     private var flashLive = true
     private var namaLive = ""
-    private var uriKlip: Uri? = null
     private var liveDihentikan = false
-    private var klipSelesai = false
-    private var klipOk = false
-    private var fotoDiminta = false
-    private var fotoStatus = FOTO_MENUNGGU
 
     private var sudahMintaIzin = false
     private var sedangMemulai = false
@@ -92,8 +90,8 @@ class MainActivity : AppCompatActivity() {
     private val sembunyikanPesan = Runnable {
         tvPesan.visibility = View.GONE
     }
+    private val rekamLiveRunnable = Runnable { rekamLive() }
     private val hentikanLiveRunnable = Runnable { akhiriRekamLive() }
-    private val fotoLiveRunnable = Runnable { ambilFotoSaatRekam() }
 
     // Dipanggil Android setelah pemilik HP menjawab dialog izin.
     private val peminta = registerForActivityResult(
@@ -157,11 +155,13 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         orientationListener?.disable()
+        // Masih menunggu lampu: batalkan, belum ada yang direkam.
+        if (faseLive == FASE_BERSIAP) akhiriLive(null)
         // Kalau aplikasi ditinggalkan saat merekam, hentikan rapi
         // agar file video tidak rusak.
         if (sedangRekam) {
             handler.removeCallbacks(hentikanLiveRunnable)
-            handler.removeCallbacks(fotoLiveRunnable)
+            liveDihentikan = true
             rekaman?.stop()
         }
         if (sedangLive) matikanTorch()
@@ -374,16 +374,19 @@ class MainActivity : AppCompatActivity() {
         else -> "kualitas lain"
     }
 
-    // Mencoba 4K dulu. Kalau gagal, turun ke 1080p, 720p, lalu 480p.
-    private fun pasangVideo(
+    // Memasang Pratinjau + Video (dipakai mode Video dan mode Live).
+    // Mencoba kualitas sesuai urutan daftar, dengan 30 fps lalu tanpa
+    // pengaturan fps. Hasil: kualitas yang berhasil, atau null.
+    private fun pasangPratinjauVideo(
         provider: ProcessCameraProvider,
-        pilihan: CameraSelector
-    ): Boolean {
+        pilihan: CameraSelector,
+        daftar: List<Quality>
+    ): Quality? {
         val rentangFps = pilihRentangFps(camera?.cameraInfo)
         val percobaanFps: List<Range<Int>?> =
             if (rentangFps != null) listOf(rentangFps, null) else listOf(null)
 
-        for (q in kualitasDidukung) {
+        for (q in daftar) {
             for (fps in percobaanFps) {
                 try {
                     val recorder = Recorder.Builder()
@@ -408,88 +411,50 @@ class MainActivity : AppCompatActivity() {
                         else -> " • ${fps.lower}-${fps.upper} fps"
                     }
                     infoKualitas = namaKualitas(q) + teksFps
-
-                    if (q != Quality.UHD) {
-                        val sebab = if (kualitasDidukung.contains(Quality.UHD)) {
-                            "4K gagal dibuka di HP ini"
-                        } else {
-                            "HP ini tidak mendukung video 4K"
-                        }
-                        tampilkanPesan("$sebab. Memakai ${namaKualitas(q)}.")
-                    }
-                    return true
+                    return q
                 } catch (e: Exception) {
                     // Gagal: coba pilihan berikutnya.
                 }
             }
         }
-        return false
+        return null
+    }
+
+    // Mode Video: mencoba 4K dulu. Kalau gagal, 1080p, 720p, lalu 480p.
+    private fun pasangVideo(
+        provider: ProcessCameraProvider,
+        pilihan: CameraSelector
+    ): Boolean {
+        val q = pasangPratinjauVideo(provider, pilihan, kualitasDidukung)
+            ?: return false
+        if (q != Quality.UHD) {
+            val sebab = if (kualitasDidukung.contains(Quality.UHD)) {
+                "4K gagal dibuka di HP ini"
+            } else {
+                "HP ini tidak mendukung video 4K"
+            }
+            tampilkanPesan("$sebab. Memakai ${namaKualitas(q)}.")
+        }
+        return true
     }
 
     // ---------- Foto Live: pemasangan kamera ----------
 
-    // Foto Live: Pratinjau + Video + Foto sekaligus. Kalau HP tidak bisa,
-    // dipakai Pratinjau + Video saja (foto nanti diambil dari klip).
+    // Foto Live memakai Pratinjau + Video saja, sama persis seperti
+    // mode Video. Foto diambil dari bingkai di tengah klip.
     // Kualitas klip: 1080p, lalu 720p, lalu 480p (4K tidak dipakai).
     private fun pasangLive(
         provider: ProcessCameraProvider,
         pilihan: CameraSelector
     ): Boolean {
         val daftar = kualitasDidukung.filter { it != Quality.UHD }
-
-        for (q in daftar) {
-            for (denganFoto in listOf(true, false)) {
-                try {
-                    val recorder = Recorder.Builder()
-                        .setQualitySelector(QualitySelector.from(q))
-                        .build()
-                    val vc = VideoCapture.Builder(recorder).build()
-
-                    val preview = Preview.Builder().build()
-                    preview.setSurfaceProvider(previewView.surfaceProvider)
-
-                    val foto: ImageCapture? = if (denganFoto) {
-                        ImageCapture.Builder()
-                            .setCaptureMode(
-                                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                            )
-                            .build()
-                    } else {
-                        null
-                    }
-                    foto?.flashMode = ImageCapture.FLASH_MODE_OFF
-
-                    provider.unbindAll()
-                    val cam = if (foto != null) {
-                        provider.bindToLifecycle(this, pilihan, preview, vc, foto)
-                    } else {
-                        provider.bindToLifecycle(this, pilihan, preview, vc)
-                    }
-                    camera = cam
-                    videoCapture = vc
-                    imageCapture = foto
-                    infoKualitas = "Live • " + namaKualitas(q)
-
-                    val catatan = mutableListOf<String>()
-                    if (q != Quality.FHD) {
-                        catatan.add("Klip memakai ${namaKualitas(q)}.")
-                    }
-                    if (foto == null) {
-                        catatan.add(
-                            "Foto diambil dari klip " +
-                                "(HP ini tidak bisa foto sambil merekam)."
-                        )
-                    }
-                    if (catatan.isNotEmpty()) {
-                        tampilkanPesan(catatan.joinToString(" "))
-                    }
-                    return true
-                } catch (e: Exception) {
-                    // Gagal: coba pilihan berikutnya.
-                }
-            }
+        val q = pasangPratinjauVideo(provider, pilihan, daftar)
+            ?: return false
+        infoKualitas = "Live • $infoKualitas"
+        if (q != Quality.FHD) {
+            tampilkanPesan("Klip Live memakai ${namaKualitas(q)}.")
         }
-        return false
+        return true
     }
 
     // ---------- Mode dan tombol rana ----------
@@ -646,16 +611,40 @@ class MainActivity : AppCompatActivity() {
     private fun durasiMs(): Long =
         durasiLive.coerceIn(1, DURASI_MAKS) * 1000L
 
+    // Tombol oranye ditekan.
     private fun mulaiLive() {
-        val vc = videoCapture
-        if (vc == null) {
+        if (videoCapture == null) {
             tampilkanPesan("Kamera belum siap, tunggu sebentar.")
             return
         }
-
         val waktu = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
             .format(Date())
         namaLive = "LIVE_$waktu"
+        liveDihentikan = false
+        faseLive = FASE_BERSIAP
+        bersihkanPesan()
+        perbaruiTampilan()
+
+        if (flashLive && adaLampu()) {
+            // Lampu dinyalakan dulu, setengah detik kemudian baru merekam,
+            // agar awal klip tidak gelap.
+            tvInfo.text = "Menyalakan lampu…"
+            nyalakanTorch()
+            handler.postDelayed(rekamLiveRunnable, JEDA_LAMPU_MS)
+        } else {
+            rekamLive()
+        }
+    }
+
+    // Mulai merekam klip Foto Live.
+    private fun rekamLive() {
+        if (faseLive != FASE_BERSIAP) return
+        val vc = videoCapture
+        if (vc == null) {
+            akhiriLive("Kamera belum siap, tunggu sebentar.")
+            return
+        }
+
         val nilai = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, namaLive)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -667,29 +656,22 @@ class MainActivity : AppCompatActivity() {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         ).setContentValues(nilai).build()
 
-        // Siapkan keadaan sebelum merekam.
-        liveDihentikan = false
-        klipSelesai = false
-        klipOk = false
-        uriKlip = null
-        fotoDiminta = false
-        fotoStatus =
-            if (imageCapture != null) FOTO_MENUNGGU else FOTO_PERLU_KLIP
-
         val (hasil, suaraAktif) = mulaiRekamanAman(vc, opsi) { e ->
             tanganiEventLive(e)
         }
         if (hasil == null) {
-            tampilkanPesan("Gagal mulai merekam Foto Live.")
+            akhiriLive("Gagal mulai merekam Foto Live.", tetap = true)
             return
         }
 
         rekaman = hasil
         sedangRekam = true
-        sedangLive = true
+        faseLive = FASE_REKAM
         tvInfo.text = "● LIVE 0 / $durasiLive dtk"
-        nyalakanTorchLive()
-        perbaruiTampilan()
+        // Pengaman: rekaman tetap dihentikan walau kabar "mulai" tidak datang.
+        handler.postDelayed(
+            hentikanLiveRunnable, durasiMs() + JEDA_PENGAMAN_MS
+        )
 
         if (!suaraAktif) {
             tampilkanPesan("Klip direkam tanpa suara (mikrofon tidak tersedia).")
@@ -700,13 +682,9 @@ class MainActivity : AppCompatActivity() {
     private fun tanganiEventLive(event: VideoRecordEvent) {
         when (event) {
             is VideoRecordEvent.Start -> {
-                // Rekaman benar-benar mulai: jadwalkan foto (di tengah klip)
-                // dan penghentian rekaman (di akhir durasi).
-                val ms = durasiMs()
-                handler.postDelayed(hentikanLiveRunnable, ms)
-                if (imageCapture != null) {
-                    handler.postDelayed(fotoLiveRunnable, ms / 2)
-                }
+                // Rekaman benar-benar mulai: hentikan setelah durasi habis.
+                handler.removeCallbacks(hentikanLiveRunnable)
+                handler.postDelayed(hentikanLiveRunnable, durasiMs())
             }
             is VideoRecordEvent.Status -> {
                 if (!liveDihentikan) {
@@ -719,123 +697,91 @@ class MainActivity : AppCompatActivity() {
                 rekaman = null
                 sedangRekam = false
                 handler.removeCallbacks(hentikanLiveRunnable)
-                handler.removeCallbacks(fotoLiveRunnable)
                 matikanTorch()
-
-                klipOk = !event.hasError()
-                if (klipOk) uriKlip = event.outputResults.outputUri
-                klipSelesai = true
-
-                // Foto belum sempat diminta: nanti diambil dari klip.
-                if (!fotoDiminta && fotoStatus == FOTO_MENUNGGU) {
-                    fotoStatus = FOTO_PERLU_KLIP
-                }
-                selesaikanLive()
+                prosesHasilLive(event.outputResults.outputUri, event.error)
             }
             else -> {}
         }
     }
 
-    // Waktu klip habis: hentikan rekaman, matikan lampu.
+    // Waktu klip habis: hentikan rekaman.
     private fun akhiriRekamLive() {
+        if (liveDihentikan) return
         liveDihentikan = true
-        handler.removeCallbacks(hentikanLiveRunnable)
         rekaman?.stop()
-        matikanTorch()
         tvInfo.text = "Menyimpan…"
     }
 
-    // Jalur utama: ambil foto beresolusi penuh saat klip masih direkam.
-    private fun ambilFotoSaatRekam() {
-        val capture = imageCapture
-        if (capture == null || !sedangRekam) {
-            if (fotoStatus == FOTO_MENUNGGU) fotoStatus = FOTO_PERLU_KLIP
-            return
-        }
-        fotoDiminta = true
-
-        val nilai = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "$namaLive.jpg")
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/KameraKu")
-            }
-        }
-        val opsi = ImageCapture.OutputFileOptions.Builder(
-            contentResolver,
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            nilai
-        ).build()
-
-        try {
-            capture.takePicture(
-                opsi,
-                ContextCompat.getMainExecutor(this),
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(
-                        hasil: ImageCapture.OutputFileResults
-                    ) {
-                        fotoStatus = FOTO_BERHASIL
-                        selesaikanLive()
-                    }
-
-                    override fun onError(exc: ImageCaptureException) {
-                        // Foto gagal: nanti diambil dari klip.
-                        fotoStatus = FOTO_PERLU_KLIP
-                        selesaikanLive()
-                    }
-                }
-            )
-        } catch (e: Exception) {
-            fotoStatus = FOTO_PERLU_KLIP
-        }
-    }
-
-    // Dipanggil setiap ada kabar (klip selesai / foto selesai).
-    // Baru bertindak kalau keduanya sudah jelas hasilnya.
-    private fun selesaikanLive() {
-        if (!sedangLive || !klipSelesai) return
-        if (fotoStatus == FOTO_MENUNGGU) return
-
-        if (fotoStatus == FOTO_PERLU_KLIP && klipOk) {
-            simpanFotoDariKlip()
-            return
-        }
-
-        val fotoOk = fotoStatus == FOTO_BERHASIL
-        val pesan = when {
-            klipOk && fotoOk -> "Foto Live tersimpan: 1 klip + 1 foto di galeri."
-            fotoOk -> "Klip video gagal, hanya foto yang tersimpan."
-            else -> "Foto Live gagal disimpan."
-        }
-        akhiriLive(pesan)
-    }
-
-    // Jalur cadangan: ambil satu bingkai dari klip yang sudah jadi.
-    private fun simpanFotoDariKlip() {
-        val uri = uriKlip
-        if (uri == null) {
-            akhiriLive("Klip tersimpan, tetapi foto gagal dibuat.")
-            return
-        }
-        tvInfo.text = "Menyimpan foto…"
+    // Klip selesai: periksa klip, ambil bingkai tengahnya, simpan sebagai
+    // foto. Pekerjaan berat dijalankan di thread terpisah.
+    private fun prosesHasilLive(uri: Uri, kode: Int) {
+        faseLive = FASE_SIMPAN
+        tvInfo.text = "Menyimpan…"
+        val nama = namaLive
         Thread {
-            val berhasil = try {
-                ambilBingkaiDanSimpan(uri)
-            } catch (e: Exception) {
-                false
+            var klipOk = false
+            var fotoOk = false
+            try {
+                val adaFile = uri != Uri.EMPTY
+                val hasilBaca: Pair<Boolean, Bitmap?> =
+                    if (adaFile) bacaKlip(uri) else Pair(false, null)
+                val bisaDibaca = hasilBaca.first
+                val bingkai = hasilBaca.second
+
+                // Beberapa kode error tetap menghasilkan file yang utuh,
+                // jadi klip dinilai dari isinya, bukan dari kodenya saja.
+                klipOk = adaFile &&
+                    (kode == VideoRecordEvent.Finalize.ERROR_NONE || bisaDibaca)
+
+                // Klip yang rusak dihapus agar tidak mengotori galeri.
+                if (adaFile && !klipOk) hapusDariGaleri(uri)
+
+                if (klipOk && bingkai != null) {
+                    fotoOk = simpanFoto(bingkai, nama)
+                }
+                bingkai?.recycle()
+            } catch (e: Throwable) {
+                // Hasil tetap dilaporkan lewat pesan di bawah.
             }
-            runOnUiThread {
-                akhiriLive(
-                    if (berhasil) {
-                        "Foto Live tersimpan: klip + foto " +
-                            "(foto diambil dari klip)."
-                    } else {
-                        "Klip tersimpan, tetapi foto gagal dibuat."
-                    }
-                )
+
+            val pesan = when {
+                klipOk && fotoOk ->
+                    "Foto Live tersimpan: 1 klip + 1 foto di galeri."
+                klipOk -> "Klip tersimpan, tetapi foto gagal dibuat."
+                else -> "Foto Live gagal (kode $kode: ${artiKode(kode)})."
             }
+            val gagal = !(klipOk && fotoOk)
+            runOnUiThread { akhiriLive(pesan, tetap = gagal) }
         }.start()
+    }
+
+    // Membuka klip: memastikan klip bisa dibaca, lalu mengambil satu
+    // bingkai dari tengahnya. Hasil: (bisa dibaca?, bingkai atau null).
+    private fun bacaKlip(uri: Uri): Pair<Boolean, Bitmap?> {
+        val pengambil = MediaMetadataRetriever()
+        return try {
+            pengambil.setDataSource(this, uri)
+            val durasiKlip = pengambil
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            val tengahUs = durasiKlip * 1000L / 2
+            val bingkai = ambilBingkai(
+                pengambil, tengahUs, MediaMetadataRetriever.OPTION_CLOSEST
+            ) ?: ambilBingkai(
+                pengambil, tengahUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            ) ?: ambilBingkai(
+                pengambil, 0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            )
+            Pair(durasiKlip > 0 || bingkai != null, bingkai)
+        } catch (e: Exception) {
+            Pair(false, null)
+        } finally {
+            try {
+                pengambil.release()
+            } catch (e: Exception) {
+                // diabaikan
+            }
+        }
     }
 
     private fun ambilBingkai(
@@ -844,46 +790,28 @@ class MainActivity : AppCompatActivity() {
         opsi: Int
     ): Bitmap? = try {
         pengambil.getFrameAtTime(waktuUs, opsi)
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
         null
     }
 
-    // Dijalankan di thread terpisah (bukan thread layar).
-    private fun ambilBingkaiDanSimpan(uri: Uri): Boolean {
-        val pengambil = MediaMetadataRetriever()
-        val bitmap: Bitmap? = try {
-            pengambil.setDataSource(this, uri)
-            val durasiMsKlip = pengambil
-                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            val tengahUs = durasiMsKlip * 1000L / 2
-            ambilBingkai(
-                pengambil, tengahUs, MediaMetadataRetriever.OPTION_CLOSEST
-            ) ?: ambilBingkai(
-                pengambil, tengahUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-            ) ?: ambilBingkai(
-                pengambil, 0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-            )
-        } finally {
-            try {
-                pengambil.release()
-            } catch (e: Exception) {
-                // diabaikan
-            }
-        }
-        if (bitmap == null) return false
-
+    // Menyimpan bitmap sebagai JPEG di Pictures/KameraKu.
+    private fun simpanFoto(bitmap: Bitmap, nama: String): Boolean {
         val nilai = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "$namaLive.jpg")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "$nama.jpg")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/KameraKu")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         }
-        val uriFoto = contentResolver.insert(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, nilai
-        ) ?: return false
+        val uriFoto = try {
+            contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, nilai
+            )
+        } catch (e: Exception) {
+            null
+        }
+        if (uriFoto == null) return false
 
         var tersimpan = false
         try {
@@ -892,59 +820,61 @@ class MainActivity : AppCompatActivity() {
                     Bitmap.CompressFormat.JPEG, 95, keluaran
                 )
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             tersimpan = false
         }
 
         if (!tersimpan) {
-            try {
-                contentResolver.delete(uriFoto, null, null)
-            } catch (e: Exception) {
-                // diabaikan
-            }
+            hapusDariGaleri(uriFoto)
             return false
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val selesai = ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            try {
+                val selesai = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                contentResolver.update(uriFoto, selesai, null, null)
+            } catch (e: Exception) {
+                // Foto sudah tertulis; diabaikan.
             }
-            contentResolver.update(uriFoto, selesai, null, null)
         }
         return true
     }
 
-    // Semua selesai: kembalikan layar ke keadaan siap.
-    private fun akhiriLive(pesan: String) {
-        handler.removeCallbacks(hentikanLiveRunnable)
-        handler.removeCallbacks(fotoLiveRunnable)
-        sedangLive = false
-        sedangRekam = false
-        rekaman = null
-        matikanTorch()
-        tampilkanPesan(pesan)
-        perbaruiTampilan()
-    }
-
-    private fun nyalakanTorchLive() {
-        if (!flashLive) return
+    private fun hapusDariGaleri(uri: Uri) {
         try {
-            if (camera?.cameraInfo?.hasFlashUnit() == true) {
-                camera?.cameraControl?.enableTorch(true)
-            }
-        } catch (e: Exception) {
-            // Lampu tidak bisa dinyalakan: klip tetap direkam.
-        }
-    }
-
-    private fun matikanTorch() {
-        try {
-            if (camera?.cameraInfo?.hasFlashUnit() == true) {
-                camera?.cameraControl?.enableTorch(false)
-            }
+            contentResolver.delete(uri, null, null)
         } catch (e: Exception) {
             // diabaikan
         }
+    }
+
+    // Arti singkat kode error rekaman, agar mudah dilaporkan.
+    private fun artiKode(kode: Int): String = when (kode) {
+        VideoRecordEvent.Finalize.ERROR_NONE -> "file klip tidak ada"
+        VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> "memori HP penuh"
+        VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE ->
+            "kamera berhenti mengirim gambar"
+        VideoRecordEvent.Finalize.ERROR_INVALID_OUTPUT_OPTIONS ->
+            "lokasi simpan ditolak"
+        VideoRecordEvent.Finalize.ERROR_ENCODING_FAILED -> "encoder video gagal"
+        VideoRecordEvent.Finalize.ERROR_RECORDER_ERROR -> "perekam bermasalah"
+        VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA ->
+            "tidak ada gambar terekam"
+        else -> "lainnya"
+    }
+
+    // Semua selesai: kembalikan layar ke keadaan siap.
+    private fun akhiriLive(pesan: String?, tetap: Boolean = false) {
+        handler.removeCallbacks(rekamLiveRunnable)
+        handler.removeCallbacks(hentikanLiveRunnable)
+        faseLive = FASE_DIAM
+        sedangRekam = false
+        rekaman = null
+        matikanTorch()
+        if (pesan != null) tampilkanPesan(pesan, tetap)
+        perbaruiTampilan()
     }
 
     private fun gantiDurasi() {
@@ -959,11 +889,30 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Flash ----------
 
+    private fun adaLampu(): Boolean =
+        camera?.cameraInfo?.hasFlashUnit() == true
+
+    private fun nyalakanTorch() {
+        try {
+            if (adaLampu()) camera?.cameraControl?.enableTorch(true)
+        } catch (e: Exception) {
+            // Lampu tidak bisa dinyalakan: klip tetap direkam.
+        }
+    }
+
+    private fun matikanTorch() {
+        try {
+            if (adaLampu()) camera?.cameraControl?.enableTorch(false)
+        } catch (e: Exception) {
+            // diabaikan
+        }
+    }
+
     private fun gantiModeFlash() {
         if (modeVideo || sedangLive) return
-        if (camera?.cameraInfo?.hasFlashUnit() != true) return
+        if (!adaLampu()) return
 
-        // Mode Live: tombol ini hanya menyala/mematikan lampu (torch).
+        // Mode Live: tombol ini hanya menyalakan/mematikan lampu (torch).
         if (modeLive) {
             flashLive = !flashLive
             perbaruiTeksFlash()
@@ -1047,7 +996,7 @@ class MainActivity : AppCompatActivity() {
         val sibuk = sedangRekam || sedangLive
 
         // Flash: tidak di mode video, dan hanya jika HP punya lampu flash.
-        val adaFlash = !modeVideo && camera?.cameraInfo?.hasFlashUnit() == true
+        val adaFlash = !modeVideo && adaLampu()
         btnFlash.visibility = if (adaFlash) View.VISIBLE else View.GONE
         btnFlash.isEnabled = !sibuk
         btnFlash.alpha = if (sibuk) 0.4f else 1f
@@ -1124,11 +1073,19 @@ class MainActivity : AppCompatActivity() {
         const val MODE_VIDEO = 1
         const val MODE_LIVE = 2
 
-        const val FOTO_MENUNGGU = 0
-        const val FOTO_BERHASIL = 1
-        const val FOTO_PERLU_KLIP = 2
+        // Tahapan Foto Live
+        const val FASE_DIAM = 0     // tidak sedang Foto Live
+        const val FASE_BERSIAP = 1  // menyalakan lampu / memulai rekam
+        const val FASE_REKAM = 2    // klip sedang direkam
+        const val FASE_SIMPAN = 3   // memeriksa klip dan menyimpan foto
 
         // Batas atas durasi klip Live (detik). Dikunci 4 agar < 5 detik.
         const val DURASI_MAKS = 4
+
+        // Jeda antara lampu menyala dan mulai merekam.
+        const val JEDA_LAMPU_MS = 500L
+
+        // Pengaman kalau kabar "rekaman mulai" tidak pernah datang.
+        const val JEDA_PENGAMAN_MS = 3000L
     }
 }
